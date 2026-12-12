@@ -39,7 +39,7 @@ My projects are split across many of my own packages, and each package produces 
 
 `SetGlobalLogger`, the `source` parameter on every call, and `LogFilter` exist precisely for this model. Everything else in the package supports it.
 
-**Positioning:** there are many excellent Go logging libraries (zap, zerolog, `slog`, ...) aimed at high-performance structured logging. logutil does not compete on that axis. It is deliberately minimal — zero dependencies, a small API surface, plus an attempt at a standard-`log` compatibility layer — and its reason to exist is the single-pipeline, main-app-decides design described above.
+**Positioning:** there are many excellent Go logging libraries (zap, zerolog, `slog`, ...) aimed at high-performance structured logging. logutil does not compete on that axis. It is deliberately minimal — zero dependencies, a small API surface, plus a standard-`log` compatibility layer — and its reason to exist is the single-pipeline, main-app-decides design described above.
 
 ---
 
@@ -51,7 +51,7 @@ My projects are split across many of my own packages, and each package produces 
   - **SimpleLogger** — Writes formatted messages to any `io.Writer` (stdout, files, etc.).
   - **BufferLogger** — Stores entries in memory for later retrieval; ideal for UIs and testing.
   - **CallbackLogger** — Invokes a custom callback function per entry; ideal for UI integration.
-- **Standard `log` compatibility (experimental)** — Same `Print*`, `Fatal*`, `Panic*`, `SetFlags`, `SetPrefix`, `SetOutput` API surface as `import "log"`; see [status and known issues](#standard-log-compatibility).
+- **Standard `log` compatibility** — Same `Print*`, `Fatal*`, `Panic*`, `SetFlags`, `SetPrefix`, `SetOutput` API surface as `import "log"`, routed through the same pipeline; see the [behavior notes](#standard-log-compatibility).
 - **Thread-safe** — All logger implementations are safe for concurrent use.
 - **Extensible** — Implement the `Logger` interface to create custom backends.
 
@@ -99,14 +99,13 @@ func main() {
 
 ## Standard `log` Compatibility
 
-**Status: experimental — incomplete attempt, pending a fix.** This layer mirrors the standard `log` API surface and compiles, but it has known behavioral issues and is not yet a faithful drop-in replacement. The native logutil API is the stable, recommended surface. Known issues:
+This layer mirrors the standard `log` API so existing projects can migrate by replacing `import "log"` with `import "github.com/acs48/logutil"` and `log.` with `logutil.`. Behavior notes:
 
-- An instance created with `New(out, prefix, flag)` (or given output via `SetOutput`) redirects the **shared backend's** output on every call instead of writing only to its own `out` — so it can hijack the sink the main application configured, which is against the core design of this package.
-- The package-level functions capture the global logger at program start, so a later `SetGlobalLogger` call is not picked up by them.
-- `SetLevel` on an instance logger has no effect: the Print family uses the internal fallback level rather than the configured one.
+- The package-level functions (`Println`, `Printf`, ...) resolve `GetGlobalLogger()` **on every call**, so the application can configure its pipeline whenever it likes and std-style logs join it, labeled with the `"stdlog"` source (`SetGlobalStdSource` changes the label; per-instance `SetSource` too).
+- Loggers created with `New(out, ...)` or given output via `SetOutput` write their formatted lines **directly** to that writer, like the standard package does — they intentionally bypass the logutil pipeline and never touch the application's sink. Pass a `nil` writer to route them through the backend instead.
+- The package-level logger starts with **no header flags** because the logutil backend already stamps timestamp, level and source; set `SetFlags(LstdFlags)` if you want the stdlib header inside the line. `New()` uses exactly the flags you pass it.
+- `SetLevel` / `SetGlobalStdLevel` choose the level the Print/Fatal/Panic families log at (default `LevelInfo`).
 - `Llongfile` / `Lshortfile` are accepted as flag constants but file/line information is not emitted yet.
-
-With that caveat, the intended usage is: replace `import "log"` with `import "github.com/acs48/logutil"` and `log.` with `logutil.` to migrate existing projects.
 
 ### Package-Level Functions
 
@@ -131,7 +130,8 @@ With that caveat, the intended usage is: replace `import "log"` with `import "gi
 
 | Function | Description |
 |---|---|
-| `logutil.SetGlobalStdLevel(level LogLevel)` | Set the default level for Print-family calls on the package-level logger |
+| `logutil.SetGlobalStdLevel(level LogLevel)` | Set the default level for Print/Fatal/Panic-family calls on the package-level logger |
+| `logutil.SetGlobalStdSource(source string)` | Set the source label for package-level std-style logs (default `"stdlog"`) |
 
 ### Instance Logger (`log.New` equivalent)
 
@@ -151,7 +151,8 @@ The returned `*stdLogger` supports all `*log.Logger` methods, plus level-specifi
 | `Info(v ...any)` / `Infof` / `Infoln` | Log at `LevelInfo` |
 | `Warn(v ...any)` / `Warnf` / `Warnln` | Log at `LevelWarn` |
 | `Error(v ...any)` / `Errorf` / `Errorln` | Log at `LevelError` |
-| `SetLevel(level LogLevel)` | Set default level for Print-family calls |
+| `SetLevel(level LogLevel)` | Set default level for Print/Fatal/Panic-family calls |
+| `SetSource(source string)` | Set the source label used when routing through a backend |
 
 **Routing to a specific backend:**
 
@@ -161,9 +162,11 @@ logger := logutil.WithBackend(backend, nil, "myapp: ", logutil.LstdFlags)
 logger.Println("this goes to the buffer")
 ```
 
+Passing a `nil` writer to `New` or `WithBackend` routes the logger's messages through the backend instead of writing directly — combine with `SetSource` to give a sub-package its own label while sharing the application's pipeline.
+
 ### Flags & Constants
 
-The following constants mirror the standard `log` package (see the status note above — `Llongfile` / `Lshortfile` are not yet emitted):
+The following constants mirror the standard `log` package (note: `Llongfile` / `Lshortfile` are accepted but file/line is not emitted yet):
 
 | Constant | Description |
 |---|---|
@@ -226,7 +229,7 @@ For package-level usage, the only changes required are:
 1. Replace `import "log"` with `import "github.com/acs48/logutil"`
 2. Replace `log.` with `logutil.` throughout your code
 
-Code that constructs its own logger with `log.New(...)` is affected by the known issues above — review it after migrating.
+Code that constructs its own logger with `log.New(...)` keeps stdlib semantics — it writes to the writer it was given, not to the logutil pipeline. Pass a `nil` writer and add a `SetSource` label if those instances should join the application's pipeline instead.
 
 ---
 
@@ -502,6 +505,7 @@ logger.Errorln("fatal error encountered")
 | `Prefix() string` | Get package-level prefix |
 | `SetPrefix(p string)` | Set package-level prefix |
 | `SetOutput(w io.Writer)` | Set package-level output |
-| `SetGlobalStdLevel(level LogLevel)` | Set default level for stdlog Print-family |
+| `SetGlobalStdLevel(level LogLevel)` | Set default level for stdlog Print/Fatal/Panic-family |
+| `SetGlobalStdSource(source string)` | Set source label for package-level stdlog calls |
 | `New(out, prefix, flag) *stdLogger` | Create a standard-log-compatible instance |
 | `WithBackend(backend, out, prefix, flag) *stdLogger` | Create stdLogger routed to specific backend |

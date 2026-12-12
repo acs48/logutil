@@ -27,10 +27,10 @@
 //   - BufferLogger — keeps entries in memory for UIs and tests.
 //   - CallbackLogger — invokes a callback per entry for UI integration.
 //
-// An experimental layer mirrors the standard library's log package API
-// (Print/Printf/Println, flags, prefix). It is work in progress; see the
-// README for current limitations. The native logutil API is the supported
-// surface.
+// The package also mirrors the standard library's log package API
+// (Print/Printf/Println, flags, prefix); those calls join the same global
+// pipeline and are labeled with the "stdlog" source. See the README for
+// behavior notes on this compatibility layer.
 //
 // All Logger implementations are safe for concurrent use.
 package logutil

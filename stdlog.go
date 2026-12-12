@@ -19,9 +19,21 @@
 // It also provides logutil.New() and logutil.WithBackend(), which return
 // logger values whose methods are API-compatible with *log.Logger.
 //
-// Status: experimental. This layer is an unfinished attempt with known
-// issues; see the "Standard log Compatibility" section of the README for
-// the current limitations. The native logutil API is the supported surface.
+// Behavior notes:
+//
+//   - Loggers without their own output writer — the package-level logger,
+//     or instances created with a nil writer — resolve GetGlobalLogger()
+//     on every call, so the application can configure its pipeline at any
+//     time. These messages carry the "stdlog" source label, changeable via
+//     SetSource or SetGlobalStdSource.
+//   - Loggers with an explicit output writer (from New or SetOutput) write
+//     their formatted lines directly to it, like the standard package
+//     does, bypassing the logutil backend and its filters.
+//   - The package-level logger starts with no header flags (flags == 0)
+//     because a logutil backend already stamps timestamp, level and
+//     source. Instances created with New() use exactly the flags passed to
+//     them.
+//   - Llongfile and Lshortfile are accepted but not emitted yet.
 
 package logutil
 
@@ -39,15 +51,15 @@ import (
 // ---------------------------------------------------------------------------
 
 const (
-	Ldate         = 1 << iota     // the date: 2009-01-23
-	Ltime                         // the time: 01:23:23
-	Lmicroseconds                 // microsecond resolution: 01:23:23.123123
-	Llongfile                     // full file name and line number: /a/b/c/d.go:23
-	Lshortfile                    // final file name element and line number: d.go:23
-	LUTC                          // If Ldate or Ltime is set, use UTC rather than the local timezone
-	Lmsgprefix                    // move the "flag" field before the message
-	Lquotespace                   // obsolete, here for historical reasons
-	LstdFlags     = Ldate | Ltime // standard default flags
+	Ldate         = 1 << iota // the date: 2009-01-23
+	Ltime                     // the time: 01:23:23
+	Lmicroseconds             // microsecond resolution: 01:23:23.123123
+	Llongfile                 // full file name and line number: /a/b/c/d.go:23
+	Lshortfile                // final file name element and line number: d.go:23
+	LUTC                      // If Ldate or Ltime is set, use UTC rather than the local timezone
+	Lmsgprefix                // move the "flag" field before the message
+	Lquotespace               // obsolete, here for historical reasons
+	LstdFlags     = Ldate | Ltime
 )
 
 // ---------------------------------------------------------------------------
@@ -55,56 +67,59 @@ const (
 // ---------------------------------------------------------------------------
 
 // stdLogger is API-compatible with *log.Logger from the standard library.
-// It delegates all logging to an underlying logutil.Logger.
+// It routes messages to a logutil.Logger backend, or writes them directly
+// to its own output writer when one was provided.
 type stdLogger struct {
-	mu       sync.Mutex
-	out      io.Writer // if non-nil, overrides the backend's output
-	prefix   string
-	flags    int
-	level    LogLevel
-	fallback LogLevel // level used when the caller doesn't specify one
-	backend  Logger   // the real logutil logger
+	mu      sync.Mutex
+	out     io.Writer // if non-nil, formatted lines are written directly here
+	prefix  string
+	flags   int
+	level   LogLevel // level used by the Print/Fatal/Panic families
+	backend Logger   // pinned backend; nil resolves the global logger at call time
+	source  string   // source label used when routing through a backend
 }
 
-// newStdLogger creates a stdLogger that wraps the global logger.
+// newStdLogger creates the package-level stdLogger. No backend is captured
+// here; it is resolved on every call so that SetGlobalLogger can be used at
+// any point in the program's lifetime.
 func newStdLogger() *stdLogger {
 	return &stdLogger{
-		flags:    LstdFlags,
-		level:    LevelInfo,
-		fallback: LevelInfo,
-		backend:  GetGlobalLogger(),
+		level:  LevelInfo,
+		source: "stdlog",
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Constructor – matches log.New(out, prefix, flag)
+// Constructors
 // ---------------------------------------------------------------------------
 
-// New creates a new stdLogger that writes to out, uses the supplied prefix,
-// and records the date and/or time according to flag.
-//
-// This is a direct analogue of log.New(out, prefix, flag).
+// New creates a logger with the given output writer, prefix and flags,
+// mirroring log.New(out, prefix, flag). Lines are formatted and written
+// directly to out, like the standard package. Passing a nil out routes
+// messages through the logutil backend (the global logger, resolved at
+// call time) instead.
 func New(out io.Writer, prefix string, flag int) *stdLogger {
 	return &stdLogger{
-		out:      out,
-		prefix:   prefix,
-		flags:    flag,
-		level:    LevelInfo,
-		fallback: LevelInfo,
-		backend:  GetGlobalLogger(),
+		out:    out,
+		prefix: prefix,
+		flags:  flag,
+		level:  LevelInfo,
+		source: "stdlog",
 	}
 }
 
-// WithBackend returns a new stdLogger configured to route messages to the
-// given logutil.Logger instead of the global one.
+// WithBackend returns a logger that routes messages to the given logutil
+// backend instead of the global logger. A nil backend resolves the global
+// logger at call time. An explicit out writer takes precedence over the
+// backend (see New).
 func WithBackend(backend Logger, out io.Writer, prefix string, flag int) *stdLogger {
 	return &stdLogger{
-		out:      out,
-		prefix:   prefix,
-		flags:    flag,
-		level:    LevelInfo,
-		fallback: LevelInfo,
-		backend:  backend,
+		out:     out,
+		prefix:  prefix,
+		flags:   flag,
+		level:   LevelInfo,
+		backend: backend,
+		source:  "stdlog",
 	}
 }
 
@@ -112,7 +127,8 @@ func WithBackend(backend Logger, out io.Writer, prefix string, flag int) *stdLog
 // Configuration methods – match *log.Logger
 // ---------------------------------------------------------------------------
 
-// SetOutput sets the output of the logger. If out is nil, os.Stderr is used.
+// SetOutput sets the output of the logger. If out is nil, os.Stderr is
+// used. Lines written to an explicit output bypass the logutil backend.
 func (l *stdLogger) SetOutput(out io.Writer) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -136,16 +152,26 @@ func (l *stdLogger) SetPrefix(prefix string) {
 	l.prefix = prefix
 }
 
-// SetLevel sets the logutil LogLevel used for messages produced by
-// Print/Printf/Println (the "info" family). Default is LevelInfo.
+// SetLevel sets the logutil LogLevel used for messages produced by the
+// Print, Fatal and Panic families. Default is LevelInfo. It applies only
+// while messages are routed through a logutil backend.
 func (l *stdLogger) SetLevel(level LogLevel) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.level = level
 }
 
+// SetSource sets the source label attached to messages routed through a
+// logutil backend. Defaults to "stdlog". It has no effect while the logger
+// writes directly to its own output writer.
+func (l *stdLogger) SetSource(source string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.source = source
+}
+
 // ---------------------------------------------------------------------------
-// Formatting helpers
+// Formatting helpers (callers must hold l.mu)
 // ---------------------------------------------------------------------------
 
 func (l *stdLogger) header() string {
@@ -202,102 +228,87 @@ func (l *stdLogger) format(s string) string {
 }
 
 // ---------------------------------------------------------------------------
-// Print family  (maps to the internal fallback level — SetLevel fix pending, see README)
+// Print family  (uses the configured level; default LevelInfo)
 // ---------------------------------------------------------------------------
 
-// Print logs using Println-style arguments. Equivalent to log.Print.
+// Print logs using Sprint-style arguments. Equivalent to log.Print.
 func (l *stdLogger) Print(v ...interface{}) {
-	msg := fmt.Sprint(v...)
-	l.log(l.fallback, msg)
+	l.log(l.level, fmt.Sprint(v...))
 }
 
 // Printf logs a formatted message. Equivalent to log.Printf.
 func (l *stdLogger) Printf(format string, v ...interface{}) {
-	msg := fmt.Sprintf(format, v...)
-	l.log(l.fallback, msg)
+	l.log(l.level, fmt.Sprintf(format, v...))
 }
 
-// Println logs using Println-style arguments. Equivalent to log.Println.
+// Println logs using Sprintln-style arguments. Equivalent to log.Println.
 func (l *stdLogger) Println(v ...interface{}) {
 	msg := fmt.Sprintln(v...)
-	msg = msg[:len(msg)-1] // trim trailing newline added by Sprintln
-	l.log(l.fallback, msg)
+	l.log(l.level, msg[:len(msg)-1])
 }
 
 // Debug logs at LevelDebug.
 func (l *stdLogger) Debug(v ...interface{}) {
-	msg := fmt.Sprint(v...)
-	l.log(LevelDebug, msg)
+	l.log(LevelDebug, fmt.Sprint(v...))
 }
 
 // Debugf logs a formatted message at LevelDebug.
 func (l *stdLogger) Debugf(format string, v ...interface{}) {
-	msg := fmt.Sprintf(format, v...)
-	l.log(LevelDebug, msg)
+	l.log(LevelDebug, fmt.Sprintf(format, v...))
 }
 
 // Debugln logs at LevelDebug.
 func (l *stdLogger) Debugln(v ...interface{}) {
 	msg := fmt.Sprintln(v...)
-	msg = msg[:len(msg)-1]
-	l.log(LevelDebug, msg)
+	l.log(LevelDebug, msg[:len(msg)-1])
 }
 
 // Info logs at LevelInfo.
 func (l *stdLogger) Info(v ...interface{}) {
-	msg := fmt.Sprint(v...)
-	l.log(LevelInfo, msg)
+	l.log(LevelInfo, fmt.Sprint(v...))
 }
 
 // Infof logs a formatted message at LevelInfo.
 func (l *stdLogger) Infof(format string, v ...interface{}) {
-	msg := fmt.Sprintf(format, v...)
-	l.log(LevelInfo, msg)
+	l.log(LevelInfo, fmt.Sprintf(format, v...))
 }
 
 // Infoln logs at LevelInfo.
 func (l *stdLogger) Infoln(v ...interface{}) {
 	msg := fmt.Sprintln(v...)
-	msg = msg[:len(msg)-1]
-	l.log(LevelInfo, msg)
+	l.log(LevelInfo, msg[:len(msg)-1])
 }
 
 // Warn logs at LevelWarn.
 func (l *stdLogger) Warn(v ...interface{}) {
-	msg := fmt.Sprint(v...)
-	l.log(LevelWarn, msg)
+	l.log(LevelWarn, fmt.Sprint(v...))
 }
 
 // Warnf logs a formatted message at LevelWarn.
 func (l *stdLogger) Warnf(format string, v ...interface{}) {
-	msg := fmt.Sprintf(format, v...)
-	l.log(LevelWarn, msg)
+	l.log(LevelWarn, fmt.Sprintf(format, v...))
 }
 
 // Warnln logs at LevelWarn.
 func (l *stdLogger) Warnln(v ...interface{}) {
 	msg := fmt.Sprintln(v...)
-	msg = msg[:len(msg)-1]
-	l.log(LevelWarn, msg)
+	l.log(LevelWarn, msg[:len(msg)-1])
 }
 
 // Error logs at LevelError.
 func (l *stdLogger) Error(v ...interface{}) {
-	msg := fmt.Sprint(v...)
-	l.log(LevelError, msg)
+	l.log(LevelError, fmt.Sprint(v...))
 }
 
 // Errorf logs a formatted message at LevelError.
 func (l *stdLogger) Errorf(format string, v ...interface{}) {
-	msg := fmt.Sprintf(format, v...)
-	l.log(LevelError, msg)
+	l.log(LevelError, fmt.Sprintf(format, v...))
 }
 
 // Errorln logs at LevelError.
 func (l *stdLogger) Errorln(v ...interface{}) {
 	msg := fmt.Sprintln(v...)
-	msg = msg[:len(msg)-1]
-	l.log(LevelError, msg)
+	l.log(LevelError, msg[:len(msg)-1])
 }
 
 // ---------------------------------------------------------------------------
@@ -306,20 +317,20 @@ func (l *stdLogger) Errorln(v ...interface{}) {
 
 // Fatal is equivalent to Print followed by os.Exit(1).
 func (l *stdLogger) Fatal(v ...interface{}) {
-	l.log(l.fallback, fmt.Sprint(v...))
+	l.log(l.level, fmt.Sprint(v...))
 	os.Exit(1)
 }
 
 // Fatalf is equivalent to Printf followed by os.Exit(1).
 func (l *stdLogger) Fatalf(format string, v ...interface{}) {
-	l.log(l.fallback, fmt.Sprintf(format, v...))
+	l.log(l.level, fmt.Sprintf(format, v...))
 	os.Exit(1)
 }
 
 // Fatalln is equivalent to Println followed by os.Exit(1).
 func (l *stdLogger) Fatalln(v ...interface{}) {
 	msg := fmt.Sprintln(v...)
-	l.log(l.fallback, msg[:len(msg)-1])
+	l.log(l.level, msg[:len(msg)-1])
 	os.Exit(1)
 }
 
@@ -330,21 +341,21 @@ func (l *stdLogger) Fatalln(v ...interface{}) {
 // Panic is equivalent to Print followed by a call to panic.
 func (l *stdLogger) Panic(v ...interface{}) {
 	s := fmt.Sprint(v...)
-	l.log(l.fallback, s)
+	l.log(l.level, s)
 	panic(s)
 }
 
 // Panicf is equivalent to Printf followed by a call to panic.
 func (l *stdLogger) Panicf(format string, v ...interface{}) {
 	s := fmt.Sprintf(format, v...)
-	l.log(l.fallback, s)
+	l.log(l.level, s)
 	panic(s)
 }
 
 // Panicln is equivalent to Println followed by a call to panic.
 func (l *stdLogger) Panicln(v ...interface{}) {
 	s := fmt.Sprintln(v...)
-	l.log(l.fallback, s[:len(s)-1])
+	l.log(l.level, s[:len(s)-1])
 	panic(s)
 }
 
@@ -352,124 +363,87 @@ func (l *stdLogger) Panicln(v ...interface{}) {
 // Internal log dispatch
 // ---------------------------------------------------------------------------
 
+// log formats msg with the std-style header and routes it either to the
+// logger's own output writer (stdlib semantics) or to a logutil backend.
 func (l *stdLogger) log(level LogLevel, msg string) {
 	l.mu.Lock()
-	backend := l.backend
-	out := l.out
-	l.mu.Unlock()
+	defer l.mu.Unlock()
 
-	if out != nil {
-		// When the caller set a custom output (via New or SetOutput),
-		// temporarily redirect the backend to write there.
-		backend.SetOutput(out)
-		defer backend.SetOutput(out) // restore is a no-op in practice
+	line := l.format(msg)
+
+	if l.out != nil {
+		fmt.Fprintln(l.out, line)
+		return
 	}
 
-	// Use "stdlog" as the source identifier so it can be filtered.
-	backend.Log("stdlog", level, "%s", l.format(msg))
+	backend := l.backend
+	if backend == nil {
+		backend = GetGlobalLogger()
+	}
+	backend.Log(l.source, level, "%s", line)
 }
 
 // ---------------------------------------------------------------------------
-// Package-level variables (mirror the standard log package)
+// Package-level logger and functions – drop-in replacement for "log"
 // ---------------------------------------------------------------------------
 
-var (
-	std   = newStdLogger()
-	stdMu sync.RWMutex
-)
+var std = newStdLogger()
 
-// ---------------------------------------------------------------------------
-// Package-level functions – drop-in replacement for "log"
-// ---------------------------------------------------------------------------
-
-// Print logs using Println-style arguments. Equivalent to log.Print.
-func Print(v ...interface{}) {
-	std.Print(v...)
-}
+// Print logs using Sprint-style arguments. Equivalent to log.Print.
+func Print(v ...interface{}) { std.Print(v...) }
 
 // Printf logs a formatted message. Equivalent to log.Printf.
-func Printf(format string, v ...interface{}) {
-	std.Printf(format, v...)
-}
+func Printf(format string, v ...interface{}) { std.Printf(format, v...) }
 
-// Println logs using Println-style arguments. Equivalent to log.Println.
-func Println(v ...interface{}) {
-	std.Println(v...)
-}
+// Println logs using Sprintln-style arguments. Equivalent to log.Println.
+func Println(v ...interface{}) { std.Println(v...) }
 
 // Fatal is equivalent to Print followed by os.Exit(1). Equivalent to log.Fatal.
-func Fatal(v ...interface{}) {
-	std.Fatal(v...)
-}
+func Fatal(v ...interface{}) { std.Fatal(v...) }
 
 // Fatalf is equivalent to Printf followed by os.Exit(1). Equivalent to log.Fatalf.
-func Fatalf(format string, v ...interface{}) {
-	std.Fatalf(format, v...)
-}
+func Fatalf(format string, v ...interface{}) { std.Fatalf(format, v...) }
 
 // Fatalln is equivalent to Println followed by os.Exit(1). Equivalent to log.Fatalln.
-func Fatalln(v ...interface{}) {
-	std.Fatalln(v...)
-}
+func Fatalln(v ...interface{}) { std.Fatalln(v...) }
 
 // Panic is equivalent to Print followed by a call to panic. Equivalent to log.Panic.
-func Panic(v ...interface{}) {
-	std.Panic(v...)
-}
+func Panic(v ...interface{}) { std.Panic(v...) }
 
 // Panicf is equivalent to Printf followed by a call to panic. Equivalent to log.Panicf.
-func Panicf(format string, v ...interface{}) {
-	std.Panicf(format, v...)
-}
+func Panicf(format string, v ...interface{}) { std.Panicf(format, v...) }
 
 // Panicln is equivalent to Println followed by a call to panic. Equivalent to log.Panicln.
-func Panicln(v ...interface{}) {
-	std.Panicln(v...)
-}
+func Panicln(v ...interface{}) { std.Panicln(v...) }
 
-// Flags returns the output flags for the logger. Equivalent to log.Flags.
+// Flags returns the output flags for the package-level logger. Equivalent to log.Flags.
 func Flags() int {
-	stdMu.RLock()
-	defer stdMu.RUnlock()
+	std.mu.Lock()
+	defer std.mu.Unlock()
 	return std.flags
 }
 
-// SetFlags sets the output flags for the logger. Equivalent to log.SetFlags.
-func SetFlags(flag int) {
-	stdMu.Lock()
-	defer stdMu.Unlock()
-	std.flags = flag
-}
+// SetFlags sets the output flags for the package-level logger. Equivalent to log.SetFlags.
+func SetFlags(flag int) { std.SetFlags(flag) }
 
-// Prefix returns the output prefix for the logger. Equivalent to log.Prefix.
+// Prefix returns the output prefix for the package-level logger. Equivalent to log.Prefix.
 func Prefix() string {
-	stdMu.RLock()
-	defer stdMu.RUnlock()
+	std.mu.Lock()
+	defer std.mu.Unlock()
 	return std.prefix
 }
 
-// SetPrefix sets the output prefix for the logger. Equivalent to log.SetPrefix.
-func SetPrefix(prefix string) {
-	stdMu.Lock()
-	defer stdMu.Unlock()
-	std.prefix = prefix
-}
+// SetPrefix sets the output prefix for the package-level logger. Equivalent to log.SetPrefix.
+func SetPrefix(prefix string) { std.SetPrefix(prefix) }
 
-// SetOutput sets the output of the logger. Equivalent to log.SetOutput.
-func SetOutput(out io.Writer) {
-	stdMu.Lock()
-	defer stdMu.Unlock()
-	if out == nil {
-		out = os.Stderr
-	}
-	std.out = out
-}
+// SetOutput sets the output of the package-level logger. Equivalent to log.SetOutput.
+// An explicit output bypasses the logutil backend (see New).
+func SetOutput(out io.Writer) { std.SetOutput(out) }
 
-// SetGlobalStdLevel sets the default level used by the Print/Printf/Println
-// family on the package-level logger. Default is LevelInfo.
-func SetGlobalStdLevel(level LogLevel) {
-	stdMu.Lock()
-	defer stdMu.Unlock()
-	std.level = level
-	std.fallback = level
-}
+// SetGlobalStdLevel sets the level used by the Print, Fatal and Panic
+// families on the package-level logger. Default is LevelInfo.
+func SetGlobalStdLevel(level LogLevel) { std.SetLevel(level) }
+
+// SetGlobalStdSource sets the source label used when the package-level
+// logger routes messages through a logutil backend. Default is "stdlog".
+func SetGlobalStdSource(source string) { std.SetSource(source) }

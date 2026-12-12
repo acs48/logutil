@@ -2,8 +2,8 @@ package logutil
 
 import (
 	"bytes"
-	"io"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -195,21 +195,20 @@ func TestStdLogger_Lmsgprefix(t *testing.T) {
 }
 
 func TestPackageLevelFunctions(t *testing.T) {
-	// Save original state
+	origGlobal := GetGlobalLogger()
 	origFlags := Flags()
 	origPrefix := Prefix()
-
-	// Reset to a clean global logger
-	filter := DefaultFilter()
-	filter.MinLevel = LevelDebug
-	SetGlobalLogger(NewSimpleLogger(io.Discard, filter))
-	// Re-initialize std logger
-	std = newStdLogger()
-
 	defer func() {
+		SetGlobalLogger(origGlobal)
 		SetFlags(origFlags)
 		SetPrefix(origPrefix)
 	}()
+
+	// Route the package-level logger into a fresh in-memory pipeline.
+	filter := DefaultFilter()
+	filter.MinLevel = LevelDebug
+	backend := NewBufferLogger(filter)
+	SetGlobalLogger(backend)
 
 	SetFlags(Ldate | Ltime)
 	if Flags() != Ldate|Ltime {
@@ -219,6 +218,18 @@ func TestPackageLevelFunctions(t *testing.T) {
 	SetPrefix("test: ")
 	if Prefix() != "test: " {
 		t.Errorf("expected prefix to be 'test: ', got %q", Prefix())
+	}
+
+	Println("routed globally")
+	entries := backend.GetEntries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry routed to the global logger, got %d", len(entries))
+	}
+	if entries[0].Source != "stdlog" {
+		t.Errorf("expected source 'stdlog', got %q", entries[0].Source)
+	}
+	if !strings.Contains(entries[0].Message, "routed globally") || !strings.Contains(entries[0].Message, "test:") {
+		t.Errorf("message missing content or prefix: %q", entries[0].Message)
 	}
 }
 
@@ -256,10 +267,12 @@ func TestStdLogger_SetLevel(t *testing.T) {
 
 	l.Println("print at debug level")
 
-	// Println uses fallback level which was set to Debug
 	entries := backend.GetEntries()
 	if len(entries) != 1 {
-		t.Errorf("expected 1 entry, got %d", len(entries))
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].Level != LevelDebug {
+		t.Errorf("Println after SetLevel(LevelDebug) logged at %v, want DEBUG", entries[0].Level)
 	}
 }
 
@@ -329,5 +342,141 @@ func TestStdLogger_SourceIsStdlog(t *testing.T) {
 
 	if entries[0].Source != "stdlog" {
 		t.Errorf("expected source 'stdlog', got %q", entries[0].Source)
+	}
+}
+
+func TestStdLogger_SetSource(t *testing.T) {
+	backend := NewBufferLogger(nil)
+
+	l := WithBackend(backend, nil, "", 0)
+	l.SetSource("worker")
+	l.Println("tagged message")
+
+	entries := backend.GetEntries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].Source != "worker" {
+		t.Errorf("expected source 'worker', got %q", entries[0].Source)
+	}
+}
+
+func TestStdLogger_BackendResolvedAtCallTime(t *testing.T) {
+	origGlobal := GetGlobalLogger()
+	defer SetGlobalLogger(origGlobal)
+
+	l := New(nil, "", 0)
+
+	first := NewBufferLogger(nil)
+	SetGlobalLogger(first)
+	l.Println("first")
+
+	second := NewBufferLogger(nil)
+	SetGlobalLogger(second)
+	l.Println("second")
+
+	if first.Len() != 1 || !strings.Contains(first.GetEntries()[0].Message, "first") {
+		t.Errorf("first global logger did not receive its message: %+v", first.GetEntries())
+	}
+	if second.Len() != 1 || !strings.Contains(second.GetEntries()[0].Message, "second") {
+		t.Errorf("second global logger did not receive its message: %+v", second.GetEntries())
+	}
+}
+
+func TestStdLogger_InstanceOutputDoesNotHijackGlobal(t *testing.T) {
+	origGlobal := GetGlobalLogger()
+	defer SetGlobalLogger(origGlobal)
+
+	var globalBuf bytes.Buffer
+	SetGlobalLogger(NewSimpleLoggerNoTimestamp(&globalBuf, DefaultFilter()))
+
+	var instanceBuf bytes.Buffer
+	l := New(&instanceBuf, "", 0)
+	l.Println("only to instance")
+
+	if !strings.Contains(instanceBuf.String(), "only to instance") {
+		t.Errorf("instance output missing message: %q", instanceBuf.String())
+	}
+	if globalBuf.Len() != 0 {
+		t.Errorf("instance with own writer hijacked the global sink: %q", globalBuf.String())
+	}
+
+	Info("mod", "global still intact")
+	if !strings.Contains(globalBuf.String(), "global still intact") {
+		t.Errorf("global pipeline broken after instance logging: %q", globalBuf.String())
+	}
+}
+
+func TestSetGlobalStdLevel(t *testing.T) {
+	origGlobal := GetGlobalLogger()
+	defer func() {
+		SetGlobalLogger(origGlobal)
+		SetGlobalStdLevel(LevelInfo)
+	}()
+
+	filter := DefaultFilter()
+	filter.MinLevel = LevelDebug
+	backend := NewBufferLogger(filter)
+	SetGlobalLogger(backend)
+
+	SetGlobalStdLevel(LevelWarn)
+	Println("warned via print")
+
+	entries := backend.GetEntries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].Level != LevelWarn {
+		t.Errorf("Println after SetGlobalStdLevel(LevelWarn) logged at %v, want WARN", entries[0].Level)
+	}
+}
+
+func TestSetGlobalStdSource(t *testing.T) {
+	origGlobal := GetGlobalLogger()
+	origSource := std.source
+	defer func() {
+		SetGlobalLogger(origGlobal)
+		SetGlobalStdSource(origSource)
+	}()
+
+	backend := NewBufferLogger(nil)
+	SetGlobalLogger(backend)
+
+	SetGlobalStdSource("main-app")
+	Println("custom source")
+
+	entries := backend.GetEntries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(entries))
+	}
+	if entries[0].Source != "main-app" {
+		t.Errorf("expected source 'main-app', got %q", entries[0].Source)
+	}
+}
+
+func TestStdLoggerConcurrentPackageLogging(t *testing.T) {
+	origGlobal := GetGlobalLogger()
+	defer SetGlobalLogger(origGlobal)
+
+	backend := NewBufferLoggerWithSize(nil, 1000)
+	SetGlobalLogger(backend)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				Println("concurrent")
+				std.SetPrefix("p")
+				std.SetFlags(0)
+				std.SetSource("stdlog")
+			}
+		}()
+	}
+	wg.Wait()
+
+	if backend.Len() == 0 {
+		t.Error("expected concurrent package-level logging to reach the global logger")
 	}
 }
