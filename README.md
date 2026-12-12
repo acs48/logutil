@@ -41,6 +41,8 @@ My projects are split across many of my own packages, and each package produces 
 
 **Positioning:** there are many excellent Go logging libraries (zap, zerolog, `slog`, ...) aimed at high-performance structured logging. logutil does not compete on that axis. It is deliberately minimal — zero dependencies, a small API surface, plus a standard-`log` compatibility layer — and its reason to exist is the single-pipeline, main-app-decides design described above.
 
+**Status:** this is a personal utility, extracted from my own projects and published in case it proves useful to others. It is not a supported product: there is no support commitment, no roadmap beyond my own needs, and nothing is expected regarding issues or pull requests — I read what comes in, in my own time. What the package does is described completely in this README, every change is tested under the race detector and verified by CI (see the badge), and the full history lives in the [CHANGELOG](CHANGELOG.md). While the version is below 1.0.0 the API may still settle; breaking changes are always recorded there, never smuggled in.
+
 ---
 
 ## Features
