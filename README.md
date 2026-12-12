@@ -105,7 +105,7 @@ This layer mirrors the standard `log` API so existing projects can migrate by re
 - Loggers created with `New(out, ...)` or given output via `SetOutput` write their formatted lines **directly** to that writer, like the standard package does — they intentionally bypass the logutil pipeline and never touch the application's sink. Pass a `nil` writer to route them through the backend instead.
 - The package-level logger starts with **no header flags** because the logutil backend already stamps timestamp, level and source; set `SetFlags(LstdFlags)` if you want the stdlib header inside the line. `New()` uses exactly the flags you pass it.
 - `SetLevel` / `SetGlobalStdLevel` choose the level the Print/Fatal/Panic families log at (default `LevelInfo`).
-- `Llongfile` / `Lshortfile` are accepted as flag constants but file/line information is not emitted yet.
+- `Llongfile` / `Lshortfile` prepend the caller's `file:line` to the header. When both are set, `Lshortfile` wins, as in the standard package.
 
 ### Package-Level Functions
 
@@ -166,7 +166,7 @@ Passing a `nil` writer to `New` or `WithBackend` routes the logger's messages th
 
 ### Flags & Constants
 
-The following constants mirror the standard `log` package (note: `Llongfile` / `Lshortfile` are accepted but file/line is not emitted yet):
+The following constants mirror the standard `log` package:
 
 | Constant | Description |
 |---|---|

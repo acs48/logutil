@@ -33,7 +33,9 @@
 //     because a logutil backend already stamps timestamp, level and
 //     source. Instances created with New() use exactly the flags passed to
 //     them.
-//   - Llongfile and Lshortfile are accepted but not emitted yet.
+//   - Llongfile / Lshortfile prepend the caller's "file:line" to the
+//     header. When both are set, Lshortfile wins, as in the standard
+//     package.
 
 package logutil
 
@@ -41,6 +43,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -197,7 +201,49 @@ func (l *stdLogger) header() string {
 		}
 	}
 
+	if l.flags&(Llongfile|Lshortfile) != 0 {
+		if file, line, ok := callerFileLine(); ok {
+			if l.flags&Lshortfile != 0 {
+				file = file[strings.LastIndexByte(file, '/')+1:]
+			}
+			if sb.Len() > 0 {
+				sb.WriteString(" ")
+			}
+			sb.WriteString(file)
+			sb.WriteString(":")
+			sb.WriteString(strconv.Itoa(line))
+			sb.WriteString(":")
+		}
+	}
+
 	return sb.String()
+}
+
+// stdlogFilePath is the path of this source file, captured at init time, so
+// callerFileLine can identify the frames that belong to the std layer.
+var stdlogFilePath = func() string {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return "stdlog.go"
+	}
+	return file
+}()
+
+// callerFileLine returns the file and line of the first stack frame outside
+// this file's std-compatibility layer, so the reported caller is the user's
+// code whether it calls an instance method or a package-level function.
+// Frames inside other files of the same package (for example the native
+// API's own helpers) are genuine callers and are not skipped.
+func callerFileLine() (string, int, bool) {
+	for i := 2; ; i++ {
+		_, file, line, ok := runtime.Caller(i)
+		if !ok {
+			return "", 0, false
+		}
+		if file != stdlogFilePath {
+			return file, line, true
+		}
+	}
 }
 
 func (l *stdLogger) format(s string) string {

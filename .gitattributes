@@ -1,0 +1,25 @@
+# Normalize line endings: files are stored with LF in the repository.
+* text=auto
+
+# Go and related source files always use LF, on every platform.
+*.go  text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+
+# Docs and config
+*.md   text
+*.yml  text
+*.yaml text
+*.json text
+
+# Windows scripts keep CRLF; Unix scripts always LF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh  text eol=lf
+
+# Binaries
+*.exe  binary
+*.dll  binary
+*.png  binary
+*.jpg  binary
+*.gz   binary

@@ -480,3 +480,64 @@ func TestStdLoggerConcurrentPackageLogging(t *testing.T) {
 		t.Error("expected concurrent package-level logging to reach the global logger")
 	}
 }
+
+func TestStdLogger_Shortfile(t *testing.T) {
+	var buf bytes.Buffer
+	l := New(&buf, "", Lshortfile)
+	l.Println("shortfile test")
+
+	out := buf.String()
+	if !strings.Contains(out, "stdlog_test.go:") {
+		t.Errorf("expected short file name with line number, got %q", out)
+	}
+	if strings.Contains(out, "/stdlog_test.go:") {
+		t.Errorf("Lshortfile must strip the directory, got %q", out)
+	}
+}
+
+func TestStdLogger_Longfile(t *testing.T) {
+	var buf bytes.Buffer
+	l := New(&buf, "", Llongfile)
+	l.Println("longfile test")
+
+	out := buf.String()
+	idx := strings.Index(out, "stdlog_test.go:")
+	if idx < 1 {
+		t.Fatalf("expected full file path with line number, got %q", out)
+	}
+	if out[idx-1] != '/' {
+		t.Errorf("Llongfile must include the full path, got %q", out)
+	}
+}
+
+func TestStdLogger_BothFileFlagsShortWins(t *testing.T) {
+	var buf bytes.Buffer
+	l := New(&buf, "", Llongfile|Lshortfile)
+	l.Println("both flags")
+
+	out := buf.String()
+	if !strings.Contains(out, "stdlog_test.go:") || strings.Contains(out, "/stdlog_test.go:") {
+		t.Errorf("Lshortfile should win when both file flags are set, got %q", out)
+	}
+}
+
+func TestStdLogger_PackageLevelShortfile(t *testing.T) {
+	origFlags := Flags()
+	origOut := std.out
+	defer func() {
+		SetFlags(origFlags)
+		std.mu.Lock()
+		std.out = origOut
+		std.mu.Unlock()
+	}()
+
+	var buf bytes.Buffer
+	SetOutput(&buf)
+	SetFlags(Lshortfile)
+	Println("package shortfile")
+
+	out := buf.String()
+	if !strings.Contains(out, "stdlog_test.go:") {
+		t.Errorf("package-level caller frame should be the test file, got %q", out)
+	}
+}
