@@ -1,3 +1,3 @@
 module github.com/acs48/logutil
 
-go 1.25
+go 1.22
