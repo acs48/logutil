@@ -1,4 +1,4 @@
-# logutil
+# logutil [![CI](https://github.com/acs48/logutil/actions/workflows/ci.yml/badge.svg)](https://github.com/acs48/logutil/actions/workflows/ci.yml)
 
 A small, dependency-free logging library for Go built around one idea: **in a multi-package project, no package decides where its logs go — only the main application does.**
 
